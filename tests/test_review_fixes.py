@@ -313,9 +313,7 @@ def test_declared_encoding_is_used(project: Path, tmp_path: Path) -> None:
     assert check(project, tmp_path, {"check": "row_counts_match"})["status"] == "PASS"
 
 
-def test_list_path_and_string_rows_are_skipped_with_a_reason(
-    project: Path, tmp_path: Path
-) -> None:
+def test_list_path_and_string_rows_are_skipped_with_a_reason(project: Path, tmp_path: Path) -> None:
     put(project, "ok.csv", "a\n1\n")
     datapackage(
         project,
@@ -371,4 +369,3 @@ def test_expected_stdout_is_matched_before_redaction(project: Path, tmp_path: Pa
     statuses = [f["status"] for f in result["findings"]]
     assert statuses[-1] == "PASS", statuses
     assert "ada@example.com" not in json.dumps(result["runs"])
-
