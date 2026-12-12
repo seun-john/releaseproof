@@ -31,20 +31,23 @@ releaseproof test spec.json --root . --allow-execution     # smoke-test an exist
   "expected_stdout": {"0": "Hello"},
   "timeout_seconds": 10,
   "exclude_paths": ["notes/*"],
+  "allow_files": ["tests/fixtures/sample.db"],
   "package_subdir": ".",
   "artifact_path": "dist-check/app-0.1.0.zip"
 }
 ```
 
-`artifact_path` is used by `inspect` and `test`; `build` creates the archive itself.
+`artifact_path` is used by `inspect` and `test`; `build` creates the archive itself. `-o` and `--html` may not point at the archive (or, for `build`, at `--archive`).
 
 ## What each step does
 
-**Build** copies the project's files into a new ZIP. It never overwrites an existing file, and it leaves out `.env`, `.env.*`, SQLite databases, other ZIPs and wheels, `reports/`, `.git`, virtual environments, `node_modules`, caches, `dist` and `build`, plus anything matching your `exclude_paths` (`fnmatch` patterns; `*` also crosses `/`). **Read the list of included files before you distribute the archive.** This is not secret detection.
+**Build** copies the project's files into a new ZIP. It never overwrites an existing file and never follows a symlink. It leaves out, in any folder: secret and local-data files (`.env` and `.env.*`, `*.db`, `*.sqlite`, `*.sqlite3` and their journal files, Access databases, `*.pem`, `*.key`, `*.p12`, `*.pfx`, keystores, `id_rsa`-style SSH keys, `credentials*.json`, `client_secret*.json`, `service-account*.json`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.htpasswd`); `.git`, virtual environments, `node_modules`, caches, `dist`, `build`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `coverage` and `htmlcov` folders. At the top level it also leaves out other ZIPs and wheels, `reports/`, `out/` and `release/`. Templates that are meant to ship (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `*.pub`) are kept. Anything matching your `exclude_paths` (`fnmatch` patterns; `*` also crosses `/`) is left out too. To ship a file that only looks secret, such as a test fixture database, list its path under `allow_files`. `build` also runs `no_hardcoded_credentials` on what it packed and reports it when something is found. **Read the list of included files before you distribute the archive.**
 
-**Inspect** refuses archives that contain traversal paths (`../`, absolute paths, drive letters, backslashes), duplicate or case-colliding names, links or special files, encrypted entries, more than 10,000 entries, or more than 100 MiB unpacked. It then checks every `expected_files` entry for existence, `min_bytes` (default 1) and an optional `sha256`.
+**Secret files fail every action.** After unpacking, `build`, `inspect` and `test` look for the secret and database file names above at any depth. If one is there and not in `allow_files`, a `FAIL` finding with `"check": "no_secret_files"` lists them, `release_ready` is false and `--strict` exits 1.
 
-**Test** does the same, then runs each command from a temporary copy with no shell, a minimal environment (your API keys and other variables are not passed on), a 1-60 second timeout, and logs capped at 64 KiB with emails, keys and similar values redacted. A timeout stops the whole process tree, not just the first process. `{python}` is replaced with the interpreter running ReleaseProof; `{root}` with the working folder. For a `.whl`, the wheel is installed with `pip --no-index --no-deps` into a fresh virtual environment and the commands run from an empty folder, so you test the installed package rather than the extracted source.
+**Inspect** refuses archives that contain traversal paths (`../`, absolute paths, drive letters, backslashes), duplicate or case-colliding names, links or special files, encrypted entries, more than 10,000 entries, or more than 100 MiB unpacked. Files are unpacked in chunks with a running size limit, so an entry that is larger than its header claims cannot fill the disk. It then checks every `expected_files` entry for existence, `min_bytes` (default 1) and an optional `sha256`.
+
+**Test** does the same, then runs each command from a temporary copy with no shell, a minimal environment (your API keys and other variables are not passed on), a 1-60 second timeout, and logs capped at 64 KiB with emails, keys and similar values redacted. A timeout stops the whole process tree, not just the first process. Every command must start with `{python}`, which is replaced with the interpreter running ReleaseProof; `{root}` is replaced with the working folder. Node and npm commands are not supported. `expected_stdout` is looked for in the first 64 KiB of the command's own output, before redaction, so expected text that contains an email still matches; the report only stores the redacted output. For a `.whl`, the wheel is installed with `pip --no-index --no-deps` into a fresh virtual environment and the commands run from an empty folder, so you test the installed package rather than the extracted source.
 
 Commands only run when you use `test` (or `build`) **and** pass `--allow-execution`. Otherwise the report says `NOT_EXECUTED`.
 
@@ -66,15 +69,15 @@ Commands only run when you use `test` (or `build`) **and** pass `--allow-executi
 
 | Check | Passes when |
 | --- | --- |
-| `json_valid` | every `.json` file parses (a byte order mark is accepted) |
+| `json_valid` | every `.json` file parses (a byte order mark is accepted). `tsconfig*.json`, `jsconfig*.json`, `devcontainer.json` and files under `.vscode/` or `.devcontainer/` may have `//` and `/* */` comments and trailing commas |
 | `max_file_bytes` | no file is larger than `bytes` |
 | `no_todo_markers` | no `TODO`, `FIXME` or `XXX` in files with the listed extensions (default: `.py .js .ts .jsx .tsx .mjs .cjs`); prose files are not looked at |
-| `no_hardcoded_credentials` | no private key, JWT, prefixed token (`sk-`, `ghp_`, `AKIA`...), `Authorization: Bearer` value, or `password` / `secret` / `token` / `api_key` assignment whose value is 8+ characters with a digit or symbol and is not a placeholder (`changeme`, `example`, `sample`, `<...>`, `${...}`, `****`, and any word you list under `placeholders`). The report names the file and line, never the value |
+| `no_hardcoded_credentials` | no private key, JWT, prefixed token (`sk-`, `ghp_`, `AKIA`...), `Authorization: Bearer` value, or `password` / `secret` / `token` / `api_key` assignment (also as the end of a longer name, such as `db_password` or `apiKey`) whose value is 8+ characters with a digit or symbol and is not a placeholder. In source code (`.py`, `.js`, `.ts` and similar) only quoted string values count, so `password = os.environ.get("DB_PASSWORD")` or `api_key = settings.API_KEY` pass; in config and text files a bare value counts too. Placeholders are whole words such as `changeme`, `example`, `sample`, `your`, `test`, `xxxx`, `<...>`, `${...}` or `****` (so `your_password_here` is a placeholder but `Latest2026!` is not), plus any word you list under `placeholders`. The report names the file and line, never the value |
 | `no_absolute_paths` | no file under `under` contains `C:\...`, `/home/...`, `/Users/...` or `/root/...` |
 | `dependencies_pinned` | every requirement is pinned with `==` (comments, `-r` and option lines are skipped) |
 | `license_matches` | the licence the metadata declares (JSON `license` or `licenses`, TOML or YAML `license`, or an SPDX id in a `copyright` line) is the licence the text of `license_file` reads as. It recognises MIT, Apache-2.0, BSD-2/3-Clause, GPL-2.0/3.0, LGPL-3.0, MPL-2.0, ISC, Unlicense, CC0 and CC-BY variants |
-| `version_matches_changelog` | the metadata `version` equals the newest version heading in the changelog (`[Unreleased]` has no version and is skipped) |
-| `row_counts_match` | every resource in `datapackage.json` that states `rows` has that many data rows in its CSV (blank lines do not count) |
+| `version_matches_changelog` | the metadata `version` equals the newest version heading in the changelog (`## 1.2.0`, `## [1.2.0]`, `## v1.2.0`, `## Version 1.2.0` or `## Release 1.2.0`; `[Unreleased]` has no version and is skipped) |
+| `row_counts_match` | every resource in `datapackage.json` that states `rows` has that many data rows in its CSV (blank lines do not count). The CSV is read as UTF-8 unless the resource declares an `encoding`; a file that does not decode, or a path outside the release, is a problem for that resource only. A resource whose `path` is a list or whose `rows` is not a whole number is listed under `skipped`; if nothing could be checked the result is `UNCHECKED` |
 
 Each check gives `PASS` or `FAIL`. When its inputs are missing or not recognised (no changelog, a licence text it cannot identify, a folder that is not in the release) it gives `UNCHECKED` with the reason, which keeps `release_ready` false and counts as undecided in the coverage. The credential and licence checks are heuristics: a clean result means nothing matched, not that the release is safe, and an unusual licence text will come back `UNCHECKED` rather than guessed.
 
