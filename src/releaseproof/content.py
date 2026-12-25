@@ -18,7 +18,9 @@ licence text it cannot identify) it gives UNCHECKED with the reason, never a gue
 
 from __future__ import annotations
 
+import codecs
 import csv
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -104,6 +106,61 @@ def _unchecked(check: str, reason: str) -> dict[str, Any]:
 # -- individual checks ---------------------------------------------------------------------
 
 
+# JSON with comments by design: TypeScript, VS Code and dev container settings.
+JSONC_NAMES = ("tsconfig*.json", "jsconfig*.json", "devcontainer.json", ".devcontainer.json")
+JSONC_FOLDERS = (".vscode", ".devcontainer")
+
+
+def _is_jsonc(rel: str) -> bool:
+    parts = rel.split("/")
+    name = parts[-1].lower()
+    return any(fnmatch.fnmatchcase(name, p) for p in JSONC_NAMES) or any(
+        part in JSONC_FOLDERS for part in parts[:-1]
+    )
+
+
+_JSONC_GAP = re.compile(r"(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*")
+
+
+def strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments and trailing commas outside strings."""
+    out: list[str] = []
+    i, n, in_string = 0, len(text), False
+    while i < n:
+        c = text[i]
+        if in_string:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            in_string = c != '"'
+            i += 1
+        elif c == '"':
+            in_string = True
+            out.append(c)
+            i += 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end < 0:
+                raise ValueError("Unterminated /* comment")
+            out.append(" ")
+            i = end + 2
+        elif c == ",":
+            gap = _JSONC_GAP.match(text, i + 1)
+            following = text[gap.end() : gap.end() + 1] if gap else ""
+            if following not in ("}", "]"):
+                out.append(c)
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def json_valid(package: Path, spec: dict[str, Any]) -> dict[str, Any]:
     problems = []
     for path in _files(package):
@@ -114,7 +171,8 @@ def json_valid(package: Path, spec: dict[str, Any]) -> dict[str, Any]:
             problems.append(f"{_rel(package, path)}: could not be read")
             continue
         try:
-            json.loads(text.lstrip("﻿"))
+            body = text.lstrip("\ufeff")
+            json.loads(strip_jsonc(body) if _is_jsonc(_rel(package, path)) else body)
         except ValueError as exc:
             problems.append(f"{_rel(package, path)}: {exc}")
     return _result("json_valid", problems, "Every .json file parses.", "A .json file is invalid.")
@@ -150,7 +208,21 @@ def no_todo_markers(package: Path, spec: dict[str, Any]) -> dict[str, Any]:
     )  # fmt: skip
 
 
+# Languages in which an unquoted value after `password =` is code (a variable, a call), not text.
+CODE_EXTENSIONS = (
+    *SOURCE_EXTENSIONS, ".rb", ".go", ".java", ".php", ".cs", ".kt", ".swift", ".rs", ".vue",
+    ".svelte", ".dart", ".scala",
+)  # fmt: skip
+_PLACEHOLDER_WORD = re.compile(
+    r"(?<![a-z0-9])(?:"
+    + "|".join(re.escape(w) for w in PLACEHOLDER_WORDS)
+    + r"|x{3,}|0{4,})(?![a-z0-9])"
+)
+
+
 def _placeholder(value: str) -> bool:
+    """Placeholder words count only as whole words: "your_password" or "test-key" are
+    placeholders, "Latest2026!" and "Contest99#" are not."""
     lowered = value.lower().strip("'\"")
     if (
         not lowered
@@ -158,7 +230,7 @@ def _placeholder(value: str) -> bool:
         or set(lowered) <= {"*", "x", "-", "."}
     ):
         return True
-    return any(word in lowered for word in PLACEHOLDER_WORDS)
+    return bool(_PLACEHOLDER_WORD.search(lowered))
 
 
 def _looks_like_a_secret(value: str) -> bool:
@@ -174,11 +246,14 @@ CREDENTIAL_PATTERNS: list[tuple[str, str, int]] = [
     for kind, pattern, group in PATTERNS
     if kind in {"PRIVATE_KEY", "JWT", "TOKEN"}
 ] + [
+    # The keyword may end a longer name (db_password, dbPassword, "apiKey"). The value is a
+    # double-quoted string (group 1), a single-quoted string (group 2) or a bare word (group 3).
     (
         "PASSWORD",
-        r"(?i)\b(?:password|passwd|pwd|secret|(?:api|access|auth|client|private)[_ -]?(?:key|token|secret)|token)"
-        r"\s*[:=]\s*[\"']?([^\s\"',;]+)",
-        1,
+        r"(?i)(?<![\w-])[\w-]*?(?:password|passwd|pwd|secret"
+        r"|(?:api|access|auth|client|private)[_ -]?(?:key|token|secret)|token)[\"']?"
+        r"\s*[:=]\s*(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\s\"',;]+))",
+        3,
     ),
     (
         "AUTHORIZATION",
@@ -195,9 +270,16 @@ def no_hardcoded_credentials(package: Path, spec: dict[str, Any]) -> dict[str, A
         text = _text(path)
         if text is None:
             continue
+        is_code = path.suffix.lower() in CODE_EXTENSIONS
         for kind, pattern, group in CREDENTIAL_PATTERNS:
             for match in re.finditer(pattern, text):
                 value = match.group(group)
+                if kind == "PASSWORD":
+                    quoted = match.group(1) if match.group(1) is not None else match.group(2)
+                    if quoted is not None:
+                        value = quoted
+                    elif is_code or "(" in value:
+                        continue  # os.environ.get(...), settings.API_KEY, a parameter name
                 if kind in ("PASSWORD", "AUTHORIZATION") and not _looks_like_a_secret(value):
                     continue
                 if _placeholder(value) or any(w in value.lower() for w in extra):
@@ -339,7 +421,9 @@ def version_matches_changelog(package: Path, spec: dict[str, Any]) -> dict[str, 
         return _unchecked("version_matches_changelog", f"{metadata} does not declare a version")
     newest = None
     for line in log_text.splitlines():
-        heading = re.match(r"^#{1,3}\s*\[?v?(\d+(?:\.\d+)+[\w.+\-]*)\]?", line, re.I)
+        heading = re.match(
+            r"^#{1,3}\s*(?:(?:version|release)\s+)?\[?v?(\d+(?:\.\d+)+[\w.+\-]*)\]?", line, re.I
+        )
         if heading:
             newest = heading.group(1)
             break  # an [Unreleased] heading has no version, so it is skipped by the pattern
@@ -365,23 +449,62 @@ def row_counts_match(package: Path, spec: dict[str, Any]) -> dict[str, Any]:
         resources = json.loads(text).get("resources", [])
     except (ValueError, AttributeError):
         return _unchecked("row_counts_match", f"{metadata} is not valid JSON")
+    if not isinstance(resources, list):
+        return _unchecked("row_counts_match", f"'resources' in {metadata} is not a list")
     stated = [r for r in resources if isinstance(r, dict) and "rows" in r and r.get("path")]
     if not stated:
         return _unchecked("row_counts_match", f"{metadata} states no row counts")
-    problems = []
+    problems: list[str] = []
+    skipped: list[str] = []
+    checked = 0
     for resource in stated:
-        path = inside(package, resource["path"])
-        if not path.is_file():
-            problems.append(f"{resource['path']}: file is not in the release")
+        # One odd resource is reported on its own; it never stops the other checks.
+        name, rows = resource["path"], resource["rows"]
+        if not isinstance(name, str):
+            skipped.append(f"{name}: path is not a single file path")
             continue
-        with path.open(newline="", encoding="utf-8-sig") as handle:
-            # blank lines are not data rows
-            actual = max(sum(1 for row in csv.reader(handle) if any(c.strip() for c in row)) - 1, 0)
-        if actual != resource["rows"]:
-            problems.append(f"{resource['path']}: states {resource['rows']} rows, has {actual}")
+        if type(rows) is not int or rows < 0:
+            skipped.append(f"{name}: rows is not a whole number")
+            continue
+        encoding = resource.get("encoding", "utf-8")
+        try:
+            if not isinstance(encoding, str):
+                raise LookupError(encoding)
+            codecs.lookup(encoding)
+        except LookupError:
+            skipped.append(f"{name}: unknown encoding {encoding!r}")
+            continue
+        if encoding.lower().replace("_", "-") in ("utf-8", "utf8"):
+            encoding = "utf-8-sig"
+        try:
+            path = inside(package, name)
+        except InputError:
+            problems.append(f"{name}: path escapes the release")
+            continue
+        if not path.is_file():
+            problems.append(f"{name}: file is not in the release")
+            continue
+        checked += 1
+        try:
+            with path.open(newline="", encoding=encoding) as handle:
+                # blank lines are not data rows
+                actual = max(
+                    sum(1 for row in csv.reader(handle) if any(c.strip() for c in row)) - 1, 0
+                )
+        except UnicodeDecodeError:
+            shown = resource.get("encoding", "utf-8")
+            problems.append(f"{name}: is not valid {shown} text")
+            continue
+        except csv.Error as exc:
+            problems.append(f"{name}: could not be read as CSV ({exc})")
+            continue
+        if actual != rows:
+            problems.append(f"{name}: states {rows} rows, has {actual}")
+    if not checked and not problems:
+        return _unchecked("row_counts_match", "; ".join(skipped))
     return _result(
         "row_counts_match", problems, "Stated row counts match the CSV files.",
-        "A stated row count does not match its CSV file.",
+        "A stated row count does not match its CSV file.", skipped=skipped,
     )  # fmt: skip
 
 

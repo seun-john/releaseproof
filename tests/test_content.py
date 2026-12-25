@@ -125,7 +125,11 @@ def test_todo_markers_respect_the_extensions_given_and_whole_words(
         ("settings.py", "PASSWORD = 'Tr0ub4dor&3xyz'\n"),
         ("k.env", "API_KEY=9f8e7d6c5b4a39281706\n"),
         ("aws.txt", "key AKIAIOSFODNN7EXAMPLQ\n"),
-        ("key.pem", "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\n"),
+        # Not key.pem: build now leaves *.pem files out of the archive altogether.
+        (
+            "deploy_key.txt",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\n",
+        ),
         ("gh.txt", "ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"),
     ],
 )
